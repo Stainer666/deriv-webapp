@@ -1,0 +1,155 @@
+import websocket
+import json
+from collections import defaultdict, Counter
+
+# === CONFIGURATION ===
+API_TOKEN = "C2XwKjN8z7PltXL"  # Replace with your valid API key
+current_index = "1HZ100V"       # Volatility index
+initial_balance = 13000.0
+initial_stake = 10.00
+
+# === GLOBAL VARIABLES ===
+remaining_balance = initial_balance
+current_stake = initial_stake
+total_profit = 0.0
+tick_index = 0
+tick_prices = []
+open_contracts = set()
+
+saved_barrier_tick94 = None  # Barrier saved from tick 94 in learning phase
+
+barrier_counts = defaultdict(lambda: defaultdict(int))
+duration_history = defaultdict(list)
+entry_digit_counts = defaultdict(lambda: defaultdict(int))
+
+learned_durations = {}
+learned_entry_digits = {}
+
+executed_barriers = set()  # Track barriers that have been traded
+
+# === HANDLERS ===
+def on_open(ws):
+    print("Requesting authorization...")
+    ws.send(json.dumps({"authorize": API_TOKEN}))
+
+def on_message(ws, message):
+    global remaining_balance, current_stake, total_profit, tick_index, saved_barrier_tick94
+
+    data = json.loads(message)
+
+    # === Authorization ===
+    if "authorize" in data:
+        print("Authorization successful.")
+        ws.send(json.dumps({"ticks": current_index, "subscribe": 1}))
+        print(f"Subscribed to ticks for {current_index}.")
+
+    # === Tick Handling ===
+    elif "tick" in data:
+        price = data["tick"]["quote"]
+        tick_index += 1
+        tick_prices.append(price)
+
+        last_digit = int(f"{price:.2f}"[-1])
+        print(f"Tick {tick_index}: {price:.2f} | Last Digit: {last_digit}")
+
+        # === LEARNING PHASE: Save tick 94 barrier ===
+        if tick_index == 94:
+            saved_barrier_tick94 = last_digit
+            print(f"Saved barrier from tick 94: {saved_barrier_tick94}")
+
+        # Collect data for duration learning
+        if tick_index >= 2 and tick_index <= 100:
+            prev_last = int(f"{tick_prices[-2]:.2f}"[-1])
+            barrier_counts[prev_last][last_digit] += 1
+            entry_digit_counts[prev_last][last_digit] += 1
+            for d in range(6, 11):
+                if tick_index > d:
+                    past_last = int(f"{tick_prices[-(d + 1)]:.2f}"[-1])
+                    if past_last != last_digit:
+                        duration_history[prev_last].append(d)
+
+        # === FINALIZE LEARNING ON TICK 100 ===
+        if tick_index == 100:
+            print("\n=== Finalizing Learning Phase ===")
+            for digit, durations in duration_history.items():
+                learned_durations[digit] = Counter(durations).most_common(1)[0][0] if durations else 6
+
+            for digit, entries in entry_digit_counts.items():
+                learned_entry_digits[digit] = max(entries.items(), key=lambda x: x[1])[0]
+
+            print("Learned Durations:", learned_durations)
+            print("Learned Entry Digits:", learned_entry_digits)
+            print("=== Trading Phase Begins ===\n")
+            tick_index = 0  # Reset for trading phase
+
+        # === TRADING PHASE ===
+        elif tick_index == 92:
+            if saved_barrier_tick94 is not None and saved_barrier_tick94 not in executed_barriers:
+                prev_last = int(f"{tick_prices[-2]:.2f}"[-1])
+                duration = learned_durations.get(prev_last, 6)
+                barrier = saved_barrier_tick94
+                print(f"Trading Phase: Tick {tick_index} → DIGITDIFF {barrier} | Duration {duration}")
+                execute_trade(ws, "DIGITDIFF", barrier, duration)
+                executed_barriers.add(barrier)
+
+    # === Buy Confirmation ===
+    elif "buy" in data:
+        contract_id = data["buy"]["contract_id"]
+        open_contracts.add(contract_id)
+        print(f"Trade Executed | Contract ID: {contract_id}")
+        ws.send(json.dumps({
+            "proposal_open_contract": 1,
+            "contract_id": contract_id
+        }))
+
+    # === Contract Outcome ===
+    elif "proposal_open_contract" in data:
+        contract = data["proposal_open_contract"]
+        contract_id = contract.get("contract_id")
+        if contract.get("is_sold") and contract_id in open_contracts:
+            profit = float(contract.get("profit", 0))
+            print(f"Contract {contract_id} closed | Profit/Loss: {profit:.2f} USD")
+            open_contracts.remove(contract_id)
+            remaining_balance += profit
+            total_profit += profit
+            current_stake = max(initial_stake, remaining_balance * 0.01)
+            print(f"Updated Balance: {remaining_balance:.2f} | Total Profit: {total_profit:.2f}")
+
+def on_error(ws, error):
+    print(f"WebSocket Error: {error}")
+
+def on_close(ws, close_status_code, close_msg):
+    print("WebSocket connection closed.")
+
+# === TRADE EXECUTION ===
+def execute_trade(ws, contract_type, barrier, duration):
+    global current_stake, current_index
+    trade_request = {
+        "buy": 1,
+        "price": current_stake,
+        "parameters": {
+            "amount": current_stake,
+            "basis": "stake",
+            "contract_type": contract_type,
+            "currency": "USD",
+            "duration": 1,
+            "duration_unit": "t",
+            "symbol": current_index,
+            "barrier": str(barrier)
+        }
+    }
+    ws.send(json.dumps(trade_request))
+    print(f"Trade Sent | Type: {contract_type}, Stake: {current_stake:.2f}, Barrier: {barrier}, Duration: {duration}")
+
+# === CONNECT TO DERIV ===
+DERIV_API_URL = "wss://ws.binaryws.com/websockets/v3?app_id=1089"
+ws = websocket.WebSocketApp(
+    DERIV_API_URL,
+    on_open=on_open,
+    on_message=on_message,
+    on_error=on_error,
+    on_close=on_close
+)
+
+print("Connecting to Deriv WebSocket API...")
+ws.run_forever()
